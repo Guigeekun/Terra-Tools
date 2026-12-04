@@ -87,6 +87,9 @@ export default function SaveConverterTab() {
   const [selectedAccountId, setSelectedAccountId] = useState('');
   const [targetFormat, setTargetFormat] = useState('retb');
   const [convertedResult, setConvertedResult] = useState(null);
+  // True while the debounced conversion is pending (or running): the download
+  // button spins and stays disabled so it can never export a stale output.
+  const [converting, setConverting] = useState(false);
   const [edits, setEdits] = useState(EMPTY_SAVE_EDITS);
   const [isWindowDragging, setIsWindowDragging] = useState(false);
   const [showJsonViewer, setShowJsonViewer] = useState(false);
@@ -99,6 +102,8 @@ export default function SaveConverterTab() {
   const [buddySearch, setBuddySearch] = useState('');
   const [buddyAddLevel, setBuddyAddLevel] = useState('1');
   const [charSearch, setCharSearch] = useState('');
+  // Character pending removal confirmation ({id} while the popup is open).
+  const [charRemoveTarget, setCharRemoveTarget] = useState(null);
   // Roster sort order: id (save order), alphabetical, or by job level.
   const [charSort, setCharSort] = useState('id');
   // Which edit-family sections are expanded (toggled from the count cards).
@@ -213,12 +218,20 @@ export default function SaveConverterTab() {
 
   // Single conversion trigger: any change to the loaded file, target format,
   // selected account, or inline edits re-runs the conversion (debounced so
-  // typing in an edit field doesn't convert every keystroke).
+  // typing in an edit field doesn't convert every keystroke). The spinner
+  // covers both the debounce wait and the conversion itself.
   useEffect(() => {
-    if (!sourceData) return;
-    const handle = setTimeout(() => {
+    if (!sourceData) {
+      // Loading another file can cancel an in-flight debounce; don't leave
+      // the flag stuck on while the editor is empty.
+      setConverting(false);
+      return;
+    }
+    setConverting(true);
+    const handle = setTimeout(async () => {
       const dataToConvert = applySaveEdits(sourceData, edits, selectedAccountId);
-      doConvert(dataToConvert, targetFormat, selectedAccountId);
+      await doConvert(dataToConvert, targetFormat, selectedAccountId);
+      setConverting(false);
     }, 300);
     return () => clearTimeout(handle);
   }, [sourceData, edits, targetFormat, selectedAccountId]);
@@ -340,8 +353,31 @@ export default function SaveConverterTab() {
   };
 
   const handleAddChar = (id) => {
-    setEdits(prev => ({ ...prev, charAdds: [...(prev.charAdds || []), { id }] }));
+    setEdits(prev => {
+      // Re-adding a previously removed character clears the removal mark.
+      const charRemovals = { ...(prev.charRemovals || {}) };
+      delete charRemovals[id];
+      return { ...prev, charRemovals, charAdds: [...(prev.charAdds || []), { id }] };
+    });
     setCharSearch('');
+  };
+
+  // Removal is a two-step edit: the cross icon only arms the confirmation
+  // popup; the roster entry is dropped from the converted save after Confirm.
+  const openRemoveCharConfirm = (c) => setCharRemoveTarget(c);
+
+  const cancelRemoveChar = () => setCharRemoveTarget(null);
+
+  const confirmRemoveChar = () => {
+    const id = charRemoveTarget?.id;
+    setCharRemoveTarget(null);
+    if (!Number.isFinite(id)) return;
+    setEdits(prev => {
+      const characters = { ...prev.characters };
+      delete characters[id];
+      return { ...prev, characters, charRemovals: { ...(prev.charRemovals || {}), [id]: true } };
+    });
+    showToast(`${getCharName(id)} marked for removal from the account.`);
   };
 
   const handleRemoveCharAdd = (addIndex) => {
@@ -468,7 +504,9 @@ export default function SaveConverterTab() {
 
   // Per-family edit counts driving the modified dots on the count cards.
   const charAdds = edits.charAdds || [];
-  const charEditCount = Object.keys(edits.characters).length + charAdds.length;
+  const charRemovals = edits.charRemovals || {};
+  const removedCharCount = Object.keys(charRemovals).length;
+  const charEditCount = Object.keys(edits.characters).length + charAdds.length + removedCharCount;
   const buddyEditCount = Object.keys(edits.buddies || {}).length + (edits.buddyAdds?.length || 0);
   const itemEditCount = Object.keys(edits.items || {}).length;
   const statEditDots = {
@@ -514,10 +552,12 @@ export default function SaveConverterTab() {
     return matches.slice(0, PICKER_LIMIT).map(m => m.id);
   }, [gamedataItems, itemSearch, heldItemIds, itemNameById]);
 
-  // Effective character roster: loaded characters plus the add-picker recruits,
-  // ordered by the roster sort (id / name / level).
+  // Effective character roster: loaded characters (minus removals) plus the
+  // add-picker recruits, ordered by the roster sort (id / name / level).
   const effectiveChars = useMemo(() => {
-    const loaded = (activeAccountSummary?.top_characters || []).map(c => ({ ...c, added: false }));
+    const loaded = (activeAccountSummary?.top_characters || [])
+      .filter(c => !charRemovals[c.id])
+      .map(c => ({ ...c, added: false }));
     const adds = charAdds.map((a, idx) => ({
       id: a.id,
       added: true,
@@ -538,7 +578,7 @@ export default function SaveConverterTab() {
       chars.sort((a, b) => a.id - b.id);
     }
     return chars;
-  }, [activeAccountSummary, charAdds, charSort, charNameById]);
+  }, [activeAccountSummary, charAdds, charRemovals, charSort, charNameById]);
 
   const ownedCharIds = useMemo(() => (
     new Set(effectiveChars.map(c => c.id))
@@ -921,13 +961,14 @@ export default function SaveConverterTab() {
                 Copy JSON
               </button>
 
-              <button 
-                type="button" 
+              <button
+                type="button"
                 className="download-btn"
                 onClick={handleDownload}
-                disabled={!convertedResult}
+                disabled={!convertedResult || converting}
+                title={converting ? 'Converting your edits…' : 'Download the converted save file'}
               >
-                <i className="fa-solid fa-download"></i>
+                <i className={`fa-solid ${converting ? 'fa-spinner fa-spin' : 'fa-download'}`}></i>
                 Download Converted Save
               </button>
             </div>
@@ -941,6 +982,14 @@ export default function SaveConverterTab() {
                   <i className="fa-solid fa-id-card"></i>
                   Character Roster ({effectiveChars.length}{' '}
                   {effectiveChars.length === 1 ? 'Character' : 'Characters'})
+                  {removedCharCount > 0 && (
+                    <span
+                      className="roster-removed-tag"
+                      title={`${removedCharCount} character${removedCharCount > 1 ? 's' : ''} marked for removal — Reset Changes undoes it`}
+                    >
+                      {removedCharCount} removed
+                    </span>
+                  )}
                 </h4>
                 <span className="roster-scroll-hint" title="Edit stats and jobs, or search to add characters">
                   <i className="fa-solid fa-pen"></i>
@@ -1024,6 +1073,16 @@ export default function SaveConverterTab() {
                             <h5>{getCharName(c.id)}</h5>
                             {c.added && <span className="char-job-tag new-tag">New</span>}
                             <span className="char-job-tag">Job {effJobId + 1}</span>
+                            {!c.added && (
+                              <button
+                                type="button"
+                                className="char-remove-btn"
+                                onClick={() => openRemoveCharConfirm(c)}
+                                title="Remove this character from the account"
+                              >
+                                <i className="fa-solid fa-xmark"></i>
+                              </button>
+                            )}
                           </div>
                           <div className="char-edit-row">
                             <label className="char-edit-field">
@@ -1372,6 +1431,33 @@ export default function SaveConverterTab() {
               </div>
             )}
           </div>
+          )}
+
+          {/* Remove-character confirmation popup */}
+          {charRemoveTarget && (
+            <div className="modal-backdrop" onClick={cancelRemoveChar}>
+              <div className="remove-confirm-card" onClick={(e) => e.stopPropagation()}>
+                <div className="remove-confirm-icon">
+                  <i className="fa-solid fa-user-slash"></i>
+                </div>
+                <h4>Remove {getCharName(charRemoveTarget.id)}?</h4>
+                <p>
+                  This character leaves the account's roster in the exported save.
+                  Your original file on disk stays untouched, and Reset Changes
+                  undoes the removal.
+                </p>
+                <div className="remove-confirm-actions">
+                  <button type="button" className="secondary-btn" onClick={cancelRemoveChar}>
+                    <i className="fa-solid fa-xmark"></i>
+                    Cancel
+                  </button>
+                  <button type="button" className="remove-confirm-btn" onClick={confirmRemoveChar}>
+                    <i className="fa-solid fa-trash-can"></i>
+                    Remove
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
 
           {/* JSON Viewer */}
