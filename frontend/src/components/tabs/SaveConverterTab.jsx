@@ -87,6 +87,9 @@ export default function SaveConverterTab() {
   const [selectedAccountId, setSelectedAccountId] = useState('');
   const [targetFormat, setTargetFormat] = useState('retb');
   const [convertedResult, setConvertedResult] = useState(null);
+  // True while the debounced conversion is pending (or running): the download
+  // button spins and stays disabled so it can never export a stale output.
+  const [converting, setConverting] = useState(false);
   const [edits, setEdits] = useState(EMPTY_SAVE_EDITS);
   const [isWindowDragging, setIsWindowDragging] = useState(false);
   const [showJsonViewer, setShowJsonViewer] = useState(false);
@@ -215,12 +218,20 @@ export default function SaveConverterTab() {
 
   // Single conversion trigger: any change to the loaded file, target format,
   // selected account, or inline edits re-runs the conversion (debounced so
-  // typing in an edit field doesn't convert every keystroke).
+  // typing in an edit field doesn't convert every keystroke). The spinner
+  // covers both the debounce wait and the conversion itself.
   useEffect(() => {
-    if (!sourceData) return;
-    const handle = setTimeout(() => {
+    if (!sourceData) {
+      // Loading another file can cancel an in-flight debounce; don't leave
+      // the flag stuck on while the editor is empty.
+      setConverting(false);
+      return;
+    }
+    setConverting(true);
+    const handle = setTimeout(async () => {
       const dataToConvert = applySaveEdits(sourceData, edits, selectedAccountId);
-      doConvert(dataToConvert, targetFormat, selectedAccountId);
+      await doConvert(dataToConvert, targetFormat, selectedAccountId);
+      setConverting(false);
     }, 300);
     return () => clearTimeout(handle);
   }, [sourceData, edits, targetFormat, selectedAccountId]);
@@ -950,13 +961,14 @@ export default function SaveConverterTab() {
                 Copy JSON
               </button>
 
-              <button 
-                type="button" 
+              <button
+                type="button"
                 className="download-btn"
                 onClick={handleDownload}
-                disabled={!convertedResult}
+                disabled={!convertedResult || converting}
+                title={converting ? 'Converting your edits…' : 'Download the converted save file'}
               >
-                <i className="fa-solid fa-download"></i>
+                <i className={`fa-solid ${converting ? 'fa-spinner fa-spin' : 'fa-download'}`}></i>
                 Download Converted Save
               </button>
             </div>

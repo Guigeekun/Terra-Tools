@@ -531,6 +531,15 @@
   box-shadow: 0 6px 20px rgba(34, 197, 94, 0.4);
 }
 
+/* While the debounced conversion re-runs, the button spins and must read as
+   unavailable rather than just muted-green */
+.download-btn:disabled {
+  cursor: wait;
+  filter: saturate(0.45) brightness(0.7);
+  box-shadow: none;
+  transform: none;
+}
+
 .action-btn {
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--border-color);
