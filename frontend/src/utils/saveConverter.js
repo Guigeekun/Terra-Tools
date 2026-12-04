@@ -788,6 +788,9 @@ export const EMPTY_SAVE_EDITS = Object.freeze({
   freeEnergy: null,
   characters: {},
   charAdds: [],
+  // Character ids (as string keys) marked for removal from the roster;
+  // re-adding the same id through the picker clears the mark.
+  charRemovals: {},
   items: {},
   // Companion copies keyed by their per-copy inventory id (iid); lv 0 removes
   // the copy. buddyAdds appends brand-new copies (each gets a fresh iid).
@@ -810,6 +813,7 @@ export function hasSaveEdits(edits) {
   if (edits.freeEnergy !== null && edits.freeEnergy !== undefined) return true;
   if (Object.keys(edits.characters || {}).length > 0) return true;
   if ((edits.charAdds || []).length > 0) return true;
+  if (Object.keys(edits.charRemovals || {}).length > 0) return true;
   if (Object.keys(edits.buddies || {}).length > 0) return true;
   if ((edits.buddyAdds || []).length > 0) return true;
   return Object.keys(edits.items || {}).length > 0;
@@ -827,7 +831,9 @@ export function applySaveEdits(data, edits, accountId = null) {
   const freeEnergy = edits.freeEnergy ?? null;
   const charEdits = edits.characters || {};
   const charAdds = Array.isArray(edits.charAdds) ? edits.charAdds : [];
-  const hasCharEdits = Object.keys(charEdits).length > 0 || charAdds.length > 0;
+  const charRemovals = edits.charRemovals || {};
+  const hasCharRemovals = Object.keys(charRemovals).length > 0;
+  const hasCharEdits = Object.keys(charEdits).length > 0 || charAdds.length > 0 || hasCharRemovals;
   const itemEdits = edits.items || {};
   const hasItemEdits = Object.keys(itemEdits).length > 0;
   const buddyEdits = edits.buddies || {};
@@ -914,6 +920,30 @@ export function applySaveEdits(data, edits, accountId = null) {
     });
   };
 
+  // Drop roster entries marked for removal. A freshly re-added id (charAdds)
+  // wins over the mark, so removal runs before appendCharAdds.
+  const removeChars = (chrdata) => {
+    if (!hasCharRemovals || !Array.isArray(chrdata)) return chrdata;
+    return chrdata.filter(c => !(c && charRemovals[c.id] && !charAdds.some(a => a && a.id === c.id)));
+  };
+
+  // Zero team-slot references to removed characters (0 = empty slot) so no
+  // party keeps pointing at a roster entry that no longer exists. Companion
+  // slots (teamBuddies / teamBuddies_VS) hold buddy ids and stay untouched.
+  const scrubRemovedTeamSlots = (ud) => {
+    if (!hasCharRemovals || !ud || typeof ud !== 'object') return;
+    const scrub = (holder, key) => {
+      const arr = holder && holder[key];
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i] && charRemovals[arr[i]]) arr[i] = 0;
+      }
+    };
+    scrub(ud, 'teamMembers');
+    scrub(ud, 'teamMembers_VS');
+    scrub(ud.multiplayData && ud.multiplayData.teamData, 'teamMembers');
+  };
+
   if (fmt === 'liminal') {
     const accounts = next.accounts || {};
     const accId = accountId || next.active_account_id || Object.keys(accounts)[0];
@@ -935,9 +965,11 @@ export function applySaveEdits(data, edits, accountId = null) {
     }
     if (hasCharEdits) {
       if (!Array.isArray(ud.chrdata)) ud.chrdata = [];
+      ud.chrdata = removeChars(ud.chrdata);
       appendCharAdds(ud.chrdata);
     }
     applyCharEdits(ud.chrdata);
+    scrubRemovedTeamSlots(ud);
     if (hasItemEdits) ud.itemList = applyItemEdits(ud.itemList);
     if (hasBuddyEdits) {
       const bi = ud.buddyInfo;
@@ -984,9 +1016,11 @@ export function applySaveEdits(data, edits, accountId = null) {
         }
         if (hasCharEdits) {
           if (!Array.isArray(sd.chrdata)) sd.chrdata = [];
+          sd.chrdata = removeChars(sd.chrdata);
           appendCharAdds(sd.chrdata);
         }
         applyCharEdits(sd.chrdata);
+        scrubRemovedTeamSlots(sd);
         if (hasItemEdits) sd.itemList = applyItemEdits(sd.itemList);
         if (hasBuddyEdits) {
           const buddyList = Array.isArray(sd.buddyInfo) ? sd.buddyInfo
@@ -1029,6 +1063,11 @@ export function applySaveEdits(data, edits, accountId = null) {
 
     // characters table rows: [userid, chr_id, luck, sb, job_id, job_levels, updated]
     if (hasCharEdits && Array.isArray(tables.characters?.rows)) {
+      if (hasCharRemovals) {
+        tables.characters.rows = tables.characters.rows.filter(
+          r => !(r && charRemovals[r[1]] && !charAdds.some(a => a && a.id === r[1]))
+        );
+      }
       if (charAdds.length) {
         const uid = tables.characters.rows[0]?.[0] ?? next.userid ?? '';
         const nowTs = Math.floor(Date.now() / 1000);
